@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math"
+	"math/big"
 	"reflect"
 	"testing"
 
@@ -24,6 +25,10 @@ var marshalJSONTestCases = []struct {
 	{
 		input:  Parameter{Type: IntegerType, Value: int64(12345)},
 		result: `{"type":"Integer","value":12345}`,
+	},
+	{
+		input:  Parameter{Type: IntegerType, Value: new(big.Int).Lsh(big.NewInt(1), 254)},
+		result: `{"type":"Integer","value":"` + new(big.Int).Lsh(big.NewInt(1), 254).String() + `"}`,
 	},
 	{
 		input:  Parameter{Type: StringType, Value: "Some string"},

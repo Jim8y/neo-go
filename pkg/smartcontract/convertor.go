@@ -13,9 +13,14 @@ func ParameterFromStackItem(i stackitem.Item, seen map[stackitem.Item]bool) Para
 	case stackitem.Null, *stackitem.Pointer:
 		return NewParameter(AnyType)
 	case *stackitem.BigInteger:
+		bi := i.Value().(*big.Int)
+		var value interface{} = bi
+		if bi.IsInt64() {
+			value = bi.Int64()
+		}
 		return Parameter{
 			Type:  IntegerType,
-			Value: i.Value().(*big.Int).Int64(),
+			Value: value,
 		}
 	case stackitem.Bool:
 		return Parameter{

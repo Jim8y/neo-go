@@ -10,14 +10,17 @@ import (
 	"fmt"
 	"io/ioutil"
 	"math"
+	"math/big"
 	"math/bits"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/nspcc-dev/neo-go/pkg/crypto/keys"
+	"github.com/nspcc-dev/neo-go/pkg/encoding/bigint"
 	"github.com/nspcc-dev/neo-go/pkg/io"
 	"github.com/nspcc-dev/neo-go/pkg/util"
+	"github.com/nspcc-dev/neo-go/pkg/vm/stackitem"
 )
 
 // Parameter represents a smart contract parameter.
@@ -65,12 +68,21 @@ func (p Parameter) MarshalJSON() ([]byte, error) {
 	case BoolType, StringType, Hash160Type, Hash256Type:
 		resultRawValue, resultErr = json.Marshal(p.Value)
 	case IntegerType:
-		val, ok := p.Value.(int64)
-		if !ok {
+		var valStr string
+		switch val := p.Value.(type) {
+		case int64:
+			valStr = strconv.FormatInt(val, 10)
+		case *big.Int:
+			err := stackitem.CheckIntegerSize(val)
+			if err != nil {
+				resultErr = err
+				break
+			}
+			valStr = val.String()
+		default:
 			resultErr = errors.New("invalid integer value")
 			break
 		}
-		valStr := strconv.FormatInt(val, 10)
 		resultRawValue = json.RawMessage(`"` + valStr + `"`)
 	case PublicKeyType, ByteArrayType, SignatureType:
 		if p.Type == PublicKeyType {
@@ -152,10 +164,19 @@ func (p *Parameter) UnmarshalJSON(data []byte) (err error) {
 		if err = json.Unmarshal(r.Value, &s); err != nil {
 			return
 		}
-		if i, err = strconv.ParseInt(s, 10, 64); err != nil {
+		i, err = strconv.ParseInt(s, 10, 64)
+		if err == nil {
+			p.Value = i
 			return
 		}
-		p.Value = i
+
+		bi, ok := new(big.Int).SetString(s, 10)
+		if !ok {
+			// In this case previous err should mean string contains non-digit characters.
+			return err
+		}
+		err = nil
+		p.Value = bi
 	case ArrayType:
 		// https://github.com/neo-project/neo/blob/3d59ecca5a8deb057bdad94b3028a6d5e25ac088/neo/Network/RPC/RpcServer.cs#L67
 		var rs []Parameter
@@ -205,7 +226,11 @@ func (p *Parameter) EncodeBinary(w *io.BinWriter) {
 	case StringType:
 		w.WriteString(p.Value.(string))
 	case IntegerType:
-		w.WriteU64LE(uint64(p.Value.(int64)))
+		val, ok := p.Value.(*big.Int)
+		if !ok {
+			val = big.NewInt(p.Value.(int64))
+		}
+		w.WriteVarBytes(bigint.ToBytes(val))
 	case ArrayType:
 		w.WriteArray(p.Value.([]Parameter))
 	case MapType:
@@ -236,7 +261,16 @@ func (p *Parameter) DecodeBinary(r *io.BinReader) {
 	case StringType:
 		p.Value = r.ReadString()
 	case IntegerType:
-		p.Value = int64(r.ReadU64LE())
+		bs := r.ReadVarBytes(bigint.MaxBytesLen)
+		if r.Err != nil {
+			return
+		}
+		val := bigint.FromBytes(bs)
+		if val.IsInt64() {
+			p.Value = val.Int64()
+		} else {
+			p.Value = val
+		}
 	case ArrayType:
 		ps := []Parameter{}
 		r.ReadArray(&ps)
