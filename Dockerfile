@@ -1,4 +1,5 @@
 # Builder image
+# TODO: use Go 1.18 in accordance with workflow Build jobs.
 FROM golang:1-alpine as builder
 
 RUN set -x \
