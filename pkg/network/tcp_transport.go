@@ -1,8 +1,8 @@
 package network
 
 import (
+	"errors"
 	"net"
-	"regexp"
 	"sync"
 	"time"
 
@@ -18,8 +18,6 @@ type TCPTransport struct {
 	lock     sync.RWMutex
 	quit     bool
 }
-
-var reClosedNetwork = regexp.MustCompile(".* use of closed network connection")
 
 // NewTCPTransport returns a new TCPTransport that will listen for
 // new incoming peer connections.
@@ -78,9 +76,7 @@ func (t *TCPTransport) Accept() {
 
 func (t *TCPTransport) isCloseError(err error) bool {
 	if opErr, ok := err.(*net.OpError); ok {
-		if reClosedNetwork.Match([]byte(opErr.Error())) {
-			return true
-		}
+		return errors.Is(opErr, net.ErrClosed)
 	}
 
 	return false
