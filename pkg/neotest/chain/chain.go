@@ -171,3 +171,28 @@ func NewMultiWithCustomConfig(t *testing.T, f func(*config.ProtocolConfiguration
 	t.Cleanup(bc.Close)
 	return bc, neotest.NewMultiSigner(multiValidatorAcc...), neotest.NewMultiSigner(multiCommitteeAcc...)
 }
+
+// NewMultiWithCustomConfigNoCheck creates new blockchain instance with custom protocol
+// configuration, 4 validators and 6 committee members. Second return value is
+// for validator signer, third -- for committee. The resulting blockchain instance
+// is not running and constructor error is not checked.
+func NewMultiWithCustomConfigNoCheck(t *testing.T, st storage.Store, f func(*config.ProtocolConfiguration)) (*core.Blockchain, neotest.Signer, neotest.Signer, error) {
+	protoCfg := config.ProtocolConfiguration{
+		Magic:              netmode.UnitTestNet,
+		SecondsPerBlock:    1,
+		StandbyCommittee:   standByCommittee,
+		ValidatorsCount:    4,
+		VerifyBlocks:       true,
+		VerifyTransactions: true,
+	}
+	if f != nil {
+		f(&protoCfg)
+	}
+	if st == nil {
+		st = storage.NewMemoryStore()
+	}
+
+	log := zaptest.NewLogger(t)
+	bc, err := core.NewBlockchain(st, protoCfg, log)
+	return bc, neotest.NewMultiSigner(multiValidatorAcc...), neotest.NewMultiSigner(multiCommitteeAcc...), err
+}
