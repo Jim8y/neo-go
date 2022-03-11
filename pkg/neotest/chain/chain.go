@@ -114,8 +114,7 @@ func NewSingle(t *testing.T) (*core.Blockchain, neotest.Signer) {
 // NewSingleWithCustomConfig creates new blockchain instance with custom protocol
 // configuration and a single validator. It also setups cleanup functions.
 func NewSingleWithCustomConfig(t *testing.T, f func(*config.ProtocolConfiguration)) (*core.Blockchain, neotest.Signer) {
-	st := storage.NewMemoryStore()
-	return NewSingleWithCustomConfigAndStore(t, f, st, true)
+	return NewSingleWithCustomConfigAndStore(t, f, nil, true)
 }
 
 func NewSingleWithCustomConfigAndStore(t *testing.T, f func(cfg *config.ProtocolConfiguration), st storage.Store, run bool) (*core.Blockchain, neotest.Signer) {
@@ -130,6 +129,9 @@ func NewSingleWithCustomConfigAndStore(t *testing.T, f func(cfg *config.Protocol
 	}
 	if f != nil {
 		f(&protoCfg)
+	}
+	if st == nil {
+		st = storage.NewMemoryStore()
 	}
 	log := zaptest.NewLogger(t)
 	bc, err := core.NewBlockchain(st, protoCfg, log)

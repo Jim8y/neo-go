@@ -1039,7 +1039,7 @@ func TestGenerateManagementHelperContracts(t *testing.T) {
 
 // getTestContractState returns 2 contracts second of which is allowed to call the first.
 func getTestContractState(t *testing.T, id1, id2 int32, sender2 util.Uint160) (*state.Contract, *state.Contract) {
-	errNotFound := errors.New("auto-generated oracle contract is not found, use TestGenerateOracleContract to regenerate")
+	errNotFound := errors.New("auto-generated oracle contract is not found, use TestGenerateManagementHelperContracts to regenerate")
 
 	neBytes, err := ioutil.ReadFile(helper1ContractNEFPath)
 	require.NoError(t, err, fmt.Errorf("nef1: %w", errNotFound))

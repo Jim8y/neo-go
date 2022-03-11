@@ -182,6 +182,19 @@ func (e *Executor) InvokeScript(t *testing.T, script []byte, signers []Signer) u
 	return tx.Hash()
 }
 
+// PrepareInvokeScript creates transaction with the specified script and signs it by the provided
+// signer.
+func (e *Executor) PrepareInvokeScript(t *testing.T, script []byte, signers []Signer, validUntilBlock ...uint32) *transaction.Transaction {
+	tx := transaction.New(script, 0)
+	tx.Nonce = Nonce()
+	tx.ValidUntilBlock = e.Chain.BlockHeight() + 1
+	if len(validUntilBlock) != 0 {
+		tx.ValidUntilBlock = validUntilBlock[0]
+	}
+	e.SignTx(t, tx, -1, signers...)
+	return tx
+}
+
 // InvokeScriptCheckHALT adds transaction with the specified script to the chain
 // and checks it's HALTed with the specified items on stack.
 func (e *Executor) InvokeScriptCheckHALT(t *testing.T, script []byte, signers []Signer, stack ...stackitem.Item) {
@@ -323,10 +336,12 @@ func (e *Executor) AddNewBlock(t *testing.T, txs ...*transaction.Transaction) *b
 }
 
 // GenerateNewBlocks adds specified number of empty blocks to the chain.
-func (e *Executor) GenerateNewBlocks(t *testing.T, count int) {
+func (e *Executor) GenerateNewBlocks(t *testing.T, count int) []*block.Block {
+	blocks := make([]*block.Block, count)
 	for i := 0; i < count; i++ {
-		e.AddNewBlock(t)
+		blocks[i] = e.AddNewBlock(t)
 	}
+	return blocks
 }
 
 // SignBlock add validators signature to b.

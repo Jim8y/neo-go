@@ -12,20 +12,34 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/nspcc-dev/neo-go/pkg/core/interop/interopnames"
+	"github.com/nspcc-dev/neo-go/pkg/core/state"
+	"github.com/nspcc-dev/neo-go/pkg/core/transaction"
+	"github.com/nspcc-dev/neo-go/pkg/crypto/hash"
+	"github.com/nspcc-dev/neo-go/pkg/rpc/response/result/subscriptions"
+	"github.com/nspcc-dev/neo-go/pkg/vm"
+	"github.com/nspcc-dev/neo-go/pkg/vm/emit"
+	"github.com/nspcc-dev/neo-go/pkg/vm/opcode"
+	"github.com/stretchr/testify/assert"
 
 	"github.com/nspcc-dev/neo-go/pkg/config"
+	"github.com/nspcc-dev/neo-go/pkg/core"
 	"github.com/nspcc-dev/neo-go/pkg/core/block"
 	"github.com/nspcc-dev/neo-go/pkg/core/chaindump"
 	"github.com/nspcc-dev/neo-go/pkg/core/dao"
 	"github.com/nspcc-dev/neo-go/pkg/core/native"
 	"github.com/nspcc-dev/neo-go/pkg/core/native/nativenames"
 	"github.com/nspcc-dev/neo-go/pkg/core/storage"
+	"github.com/nspcc-dev/neo-go/pkg/encoding/address"
 	"github.com/nspcc-dev/neo-go/pkg/encoding/fixedn"
 	"github.com/nspcc-dev/neo-go/pkg/interop/native/roles"
 	"github.com/nspcc-dev/neo-go/pkg/io"
 	"github.com/nspcc-dev/neo-go/pkg/neotest"
 	"github.com/nspcc-dev/neo-go/pkg/neotest/chain"
 	"github.com/nspcc-dev/neo-go/pkg/rpc/client/nns"
+	"github.com/nspcc-dev/neo-go/pkg/smartcontract/trigger"
 	"github.com/nspcc-dev/neo-go/pkg/util"
 	"github.com/nspcc-dev/neo-go/pkg/vm/stackitem"
 	"github.com/nspcc-dev/neo-go/pkg/wallet"
@@ -34,8 +48,12 @@ import (
 
 var notaryModulePath = filepath.Join("..", "services", "notary")
 
-// examplesPrefix is a prefix of the example smart-contracts.
-const examplesPrefix = "../../examples/"
+const (
+	// examplesPrefix is a prefix of the example smart-contracts.
+	examplesPrefix = "../../examples/"
+	// bcPersistInterval is the time period Blockchain persists changes to the underlying storage.
+	bcPersistInterval = time.Second
+)
 
 // This function generates "../rpc/testdata/testblocks.acc" file which contains data
 // for RPC unit tests. It also is a nice integration test.
@@ -591,5 +609,467 @@ func TestBlockchain_StartFromExistingDB(t *testing.T) {
 		ps = newPS(t)
 		_, _, _, err := chain.NewMultiWithCustomConfigNoCheck(t, ps, customConfig)
 		require.NoError(t, err)
+	})
+}
+
+func TestBlockchain_GetHeader(t *testing.T) {
+	bc, acc := chain.NewSingle(t)
+	e := neotest.NewExecutor(t, bc, acc, acc)
+	neoValidatorInvoker := e.ValidatorInvoker(e.NativeHash(t, nativenames.Neo))
+
+	tx := neoValidatorInvoker.PrepareInvoke(t, "transfer", acc.ScriptHash(), util.Uint160{1, 2, 3}, 1, nil)
+	block := e.AddNewBlock(t, tx)
+
+	hash := block.Hash()
+	header, err := bc.GetHeader(hash)
+	require.NoError(t, err)
+	assert.Equal(t, &block.Header, header)
+
+	b2 := e.NewUnsignedBlock(t)
+	_, err = bc.GetHeader(b2.Hash())
+	assert.Error(t, err)
+}
+
+func TestBlockchain_GetBlock(t *testing.T) {
+	bc, acc := chain.NewSingle(t)
+	e := neotest.NewExecutor(t, bc, acc, acc)
+	blocks := e.GenerateNewBlocks(t, 10)
+	neoValidatorInvoker := e.ValidatorInvoker(e.NativeHash(t, nativenames.Neo))
+
+	for i := 0; i < len(blocks); i++ {
+		block, err := bc.GetBlock(blocks[i].Hash())
+		require.NoErrorf(t, err, "can't get block %d: %s, attempt %d", i, err)
+		assert.Equal(t, blocks[i].Index, block.Index)
+		assert.Equal(t, blocks[i].Hash(), block.Hash())
+	}
+
+	t.Run("store only header", func(t *testing.T) {
+		t.Run("non-empty block", func(t *testing.T) {
+			tx := neoValidatorInvoker.PrepareInvoke(t, "transfer", acc.ScriptHash(), util.Uint160{1, 2, 3}, 1, nil)
+			b := e.NewUnsignedBlock(t, tx)
+			e.SignBlock(b)
+			require.NoError(t, bc.AddHeaders(&b.Header))
+
+			_, err := bc.GetBlock(b.Hash())
+			require.Error(t, err)
+
+			_, err = bc.GetHeader(b.Hash())
+			require.NoError(t, err)
+
+			require.NoError(t, bc.AddBlock(b))
+
+			_, err = bc.GetBlock(b.Hash())
+			require.NoError(t, err)
+		})
+		t.Run("empty block", func(t *testing.T) {
+			b := e.NewUnsignedBlock(t)
+			e.SignBlock(b)
+
+			require.NoError(t, bc.AddHeaders(&b.Header))
+
+			_, err := bc.GetBlock(b.Hash())
+			require.NoError(t, err)
+		})
+	})
+}
+
+func TestBlockchain_IsTxStillRelevant(t *testing.T) {
+	bc, acc := chain.NewSingleWithCustomConfig(t, func(c *config.ProtocolConfiguration) {
+		c.P2PSigExtensions = true
+	})
+	e := neotest.NewExecutor(t, bc, acc, acc)
+
+	mp := bc.GetMemPool()
+
+	t.Run("small ValidUntilBlock", func(t *testing.T) {
+		tx := e.PrepareInvokeScript(t, []byte{byte(opcode.PUSH1)}, []neotest.Signer{acc}, bc.BlockHeight()+1)
+
+		require.True(t, bc.IsTxStillRelevant(tx, nil, false))
+		e.AddNewBlock(t)
+		require.False(t, bc.IsTxStillRelevant(tx, nil, false))
+	})
+
+	t.Run("tx is already persisted", func(t *testing.T) {
+		tx := e.PrepareInvokeScript(t, []byte{byte(opcode.PUSH1)}, []neotest.Signer{acc}, bc.BlockHeight()+2)
+
+		require.True(t, bc.IsTxStillRelevant(tx, nil, false))
+		e.AddNewBlock(t, tx)
+		require.False(t, bc.IsTxStillRelevant(tx, nil, false))
+	})
+
+	t.Run("tx with Conflicts attribute", func(t *testing.T) {
+		tx1 := e.PrepareInvokeScript(t, []byte{byte(opcode.PUSH1)}, []neotest.Signer{acc}, bc.BlockHeight()+5)
+
+		tx2 := transaction.New([]byte{byte(opcode.PUSH1)}, 0)
+		tx2.Nonce = neotest.Nonce()
+		tx2.ValidUntilBlock = e.Chain.BlockHeight() + 5
+		tx2.Attributes = []transaction.Attribute{{
+			Type:  transaction.ConflictsT,
+			Value: &transaction.Conflicts{Hash: tx1.Hash()},
+		}}
+		e.SignTx(t, tx2, -1, acc)
+
+		require.True(t, bc.IsTxStillRelevant(tx1, mp, false))
+		require.NoError(t, bc.PoolTx(tx2))
+		require.False(t, bc.IsTxStillRelevant(tx1, mp, false))
+	})
+	t.Run("NotValidBefore", func(t *testing.T) {
+		tx3 := transaction.New([]byte{byte(opcode.PUSH1)}, 0)
+		tx3.Nonce = neotest.Nonce()
+		tx3.Attributes = []transaction.Attribute{{
+			Type:  transaction.NotValidBeforeT,
+			Value: &transaction.NotValidBefore{Height: bc.BlockHeight() + 1},
+		}}
+		tx3.ValidUntilBlock = bc.BlockHeight() + 2
+		e.SignTx(t, tx3, -1, acc)
+
+		require.False(t, bc.IsTxStillRelevant(tx3, nil, false))
+		e.AddNewBlock(t)
+		require.True(t, bc.IsTxStillRelevant(tx3, nil, false))
+	})
+	t.Run("contract witness check fails", func(t *testing.T) {
+		src := fmt.Sprintf(`package verify
+		import (
+			"github.com/nspcc-dev/neo-go/pkg/interop/contract"
+			"github.com/nspcc-dev/neo-go/pkg/interop/util"
+		)
+		func Verify() bool {
+			addr := util.FromAddress("`+address.Uint160ToString(e.NativeHash(t, nativenames.Ledger))+`")
+			currentHeight := contract.Call(addr, "currentIndex", contract.ReadStates)
+			return currentHeight.(int) < %d
+		}`, bc.BlockHeight()+2) // deploy + next block
+		cfg := `Name: verification_contract`
+		tmp := t.TempDir()
+		srcPath := filepath.Join(tmp, "contract.go")
+		require.NoError(t, os.WriteFile(srcPath, []byte(src), os.ModePerm))
+		cfgPath := filepath.Join(tmp, "config.yml")
+		require.NoError(t, os.WriteFile(cfgPath, []byte(cfg), os.ModePerm))
+		// TODO: compilation fails somehow, fix it
+		// Received unexpected error:
+		//        	            	/tmp/TestBlockchain_IsTxStillRelevantcontract_witness_check_fails4027648775/001/contract.go:3:4: could not import github.com/nspcc-dev/neo-go/pkg/interop/contract (invalid package name: "")
+		c := neotest.CompileFile(t, acc.ScriptHash(), srcPath, cfgPath)
+		e.DeployContract(t, c, nil)
+
+		tx := transaction.New([]byte{byte(opcode.PUSH1)}, 0)
+		tx.Nonce = neotest.Nonce()
+		tx.ValidUntilBlock = bc.BlockHeight() + 2
+		tx.Signers = []transaction.Signer{
+			{
+				Account: c.Hash,
+				Scopes:  transaction.None,
+			},
+		}
+		tx.NetworkFee += 10_000_000
+		tx.Scripts = []transaction.Witness{{}}
+
+		require.True(t, bc.IsTxStillRelevant(tx, mp, false))
+		e.AddNewBlock(t)
+		require.False(t, bc.IsTxStillRelevant(tx, mp, false))
+	})
+}
+
+func TestBlockchain_MemPoolRemoval(t *testing.T) {
+	const added = 16
+	const notAdded = 32
+	bc, acc := chain.NewSingle(t)
+	e := neotest.NewExecutor(t, bc, acc, acc)
+
+	addedTxes := make([]*transaction.Transaction, added)
+	notAddedTxes := make([]*transaction.Transaction, notAdded)
+	for i := range addedTxes {
+		addedTxes[i] = e.PrepareInvokeScript(t, []byte{byte(opcode.PUSH1)}, []neotest.Signer{acc}, 100)
+		require.NoError(t, bc.PoolTx(addedTxes[i]))
+	}
+	for i := range notAddedTxes {
+		notAddedTxes[i] = e.PrepareInvokeScript(t, []byte{byte(opcode.PUSH1)}, []neotest.Signer{acc}, 100)
+		require.NoError(t, bc.PoolTx(notAddedTxes[i]))
+	}
+	mempool := bc.GetMemPool()
+	e.AddNewBlock(t, addedTxes...)
+	for _, tx := range addedTxes {
+		require.False(t, mempool.ContainsKey(tx.Hash()))
+	}
+	for _, tx := range notAddedTxes {
+		require.True(t, mempool.ContainsKey(tx.Hash()))
+	}
+}
+
+func TestBlockchain_HasBlock(t *testing.T) {
+	bc, acc := chain.NewSingle(t)
+	e := neotest.NewExecutor(t, bc, acc, acc)
+
+	blocks := e.GenerateNewBlocks(t, 10)
+
+	for i := 0; i < len(blocks); i++ {
+		assert.True(t, bc.HasBlock(blocks[i].Hash()))
+	}
+	newBlock := e.NewUnsignedBlock(t)
+	assert.False(t, bc.HasBlock(newBlock.Hash()))
+}
+
+func TestBlockchain_GetTransaction(t *testing.T) {
+	bc, acc := chain.NewSingle(t)
+	e := neotest.NewExecutor(t, bc, acc, acc)
+
+	tx1 := e.PrepareInvokeScript(t, []byte{byte(opcode.PUSH1)}, []neotest.Signer{acc})
+	e.AddNewBlock(t, tx1)
+
+	tx2 := e.PrepareInvokeScript(t, []byte{byte(opcode.PUSH2)}, []neotest.Signer{acc})
+	tx2Size := io.GetVarSize(tx2)
+	b := e.AddNewBlock(t, tx2)
+
+	tx, height, err := bc.GetTransaction(b.Transactions[0].Hash())
+	require.Nil(t, err)
+	assert.Equal(t, b.Index, height)
+	assert.Equal(t, tx2Size, tx.Size())
+	assert.Equal(t, b.Transactions[0], tx)
+	assert.Equal(t, 1, io.GetVarSize(tx.Attributes))
+	assert.Equal(t, 1, io.GetVarSize(tx.Scripts))
+}
+
+func TestBlockchain_GetClaimable(t *testing.T) {
+	bc, acc := chain.NewSingle(t)
+	e := neotest.NewExecutor(t, bc, acc, acc)
+
+	e.GenerateNewBlocks(t, 10)
+
+	t.Run("first generation period", func(t *testing.T) {
+		amount, err := bc.CalculateClaimable(acc.ScriptHash(), 1)
+		require.NoError(t, err)
+		require.EqualValues(t, big.NewInt(5*native.GASFactor/10), amount)
+	})
+}
+
+func TestBlockchain_Close(t *testing.T) {
+	defer func() {
+		r := recover()
+		assert.NotNil(t, r)
+	}()
+	st := storage.NewMemoryStore()
+	bc, acc := chain.NewSingleWithCustomConfigAndStore(t, nil, st, false)
+	e := neotest.NewExecutor(t, bc, acc, acc)
+	go bc.Run()
+	e.GenerateNewBlocks(t, 10)
+	bc.Close()
+	// It's a hack, but we use internal knowledge of MemoryStore
+	// implementation which makes it completely unusable (up to panicing)
+	// after Close().
+	st.PutChangeSet(map[string][]byte{"0": []byte{1}}, nil)
+
+	// This should never be executed.
+	assert.Nil(t, t)
+}
+
+func TestBlockchain_Subscriptions(t *testing.T) {
+	// We use buffering here as a substitute for reader goroutines, events
+	// get queued up and we read them one by one here.
+	const chBufSize = 16
+	blockCh := make(chan *block.Block, chBufSize)
+	txCh := make(chan *transaction.Transaction, chBufSize)
+	notificationCh := make(chan *subscriptions.NotificationEvent, chBufSize)
+	executionCh := make(chan *state.AppExecResult, chBufSize)
+
+	bc, acc := chain.NewSingle(t)
+	e := neotest.NewExecutor(t, bc, acc, acc)
+	nativeGASHash := e.NativeHash(t, nativenames.Gas)
+	bc.SubscribeForBlocks(blockCh)
+	bc.SubscribeForTransactions(txCh)
+	bc.SubscribeForNotifications(notificationCh)
+	bc.SubscribeForExecutions(executionCh)
+
+	assert.Empty(t, notificationCh)
+	assert.Empty(t, executionCh)
+	assert.Empty(t, blockCh)
+	assert.Empty(t, txCh)
+
+	generatedB := e.AddNewBlock(t)
+	require.Eventually(t, func() bool { return len(blockCh) != 0 }, time.Second, 10*time.Millisecond)
+	assert.Len(t, notificationCh, 1) // validator bounty
+	assert.Len(t, executionCh, 2)
+	assert.Empty(t, txCh)
+
+	b := <-blockCh
+	assert.Equal(t, generatedB, b)
+	assert.Empty(t, blockCh)
+
+	aer := <-executionCh
+	assert.Equal(t, b.Hash(), aer.Container)
+	aer = <-executionCh
+	assert.Equal(t, b.Hash(), aer.Container)
+
+	notif := <-notificationCh
+	require.Equal(t, bc.UtilityTokenHash(), notif.ScriptHash)
+
+	script := io.NewBufBinWriter()
+	emit.Bytes(script.BinWriter, []byte("yay!"))
+	emit.Syscall(script.BinWriter, interopnames.SystemRuntimeNotify)
+	require.NoError(t, script.Err)
+	txGood1 := e.PrepareInvokeScript(t, script.Bytes(), []neotest.Signer{acc})
+
+	// Reset() reuses the script buffer and we need to keep scripts.
+	script = io.NewBufBinWriter()
+	emit.Bytes(script.BinWriter, []byte("nay!"))
+	emit.Syscall(script.BinWriter, interopnames.SystemRuntimeNotify)
+	emit.Opcodes(script.BinWriter, opcode.THROW)
+	require.NoError(t, script.Err)
+	txBad := e.PrepareInvokeScript(t, script.Bytes(), []neotest.Signer{acc})
+
+	script = io.NewBufBinWriter()
+	emit.Bytes(script.BinWriter, []byte("yay! yay! yay!"))
+	emit.Syscall(script.BinWriter, interopnames.SystemRuntimeNotify)
+	require.NoError(t, script.Err)
+	txGood2 := e.PrepareInvokeScript(t, script.Bytes(), []neotest.Signer{acc})
+
+	invBlock := e.AddNewBlock(t, txGood1, txBad, txGood2)
+
+	require.Eventually(t, func() bool {
+		return len(blockCh) != 0 && len(txCh) != 0 &&
+			len(notificationCh) != 0 && len(executionCh) != 0
+	}, time.Second, 10*time.Millisecond)
+
+	b = <-blockCh
+	require.Equal(t, invBlock, b)
+	assert.Empty(t, blockCh)
+
+	exec := <-executionCh
+	require.Equal(t, b.Hash(), exec.Container)
+	require.Equal(t, exec.VMState, vm.HaltState)
+
+	// 3 burn events for every tx and 1 mint for primary node
+	require.True(t, len(notificationCh) >= 4)
+	for i := 0; i < 4; i++ {
+		notif := <-notificationCh
+		require.Equal(t, nativeGASHash, notif.ScriptHash)
+	}
+
+	// Follow in-block transaction order.
+	for _, txExpected := range invBlock.Transactions {
+		tx := <-txCh
+		require.Equal(t, txExpected, tx)
+		exec := <-executionCh
+		require.Equal(t, tx.Hash(), exec.Container)
+		if exec.VMState == vm.HaltState {
+			notif := <-notificationCh
+			require.Equal(t, hash.Hash160(tx.Script), notif.ScriptHash)
+		}
+	}
+	assert.Empty(t, txCh)
+	assert.Len(t, notificationCh, 1)
+	assert.Len(t, executionCh, 1)
+
+	notif = <-notificationCh
+	require.Equal(t, bc.UtilityTokenHash(), notif.ScriptHash)
+
+	exec = <-executionCh
+	require.Equal(t, b.Hash(), exec.Container)
+	require.Equal(t, exec.VMState, vm.HaltState)
+
+	bc.UnsubscribeFromBlocks(blockCh)
+	bc.UnsubscribeFromTransactions(txCh)
+	bc.UnsubscribeFromNotifications(notificationCh)
+	bc.UnsubscribeFromExecutions(executionCh)
+
+	// Ensure that new blocks are processed correctly after unsubscription.
+	e.GenerateNewBlocks(t, 2*chBufSize)
+}
+
+func TestBlockchain_RemoveUntraceable(t *testing.T) {
+	check := func(t *testing.T, bc *core.Blockchain, tHash, bHash, sHash util.Uint256, errorExpected bool) {
+		_, _, err := bc.GetTransaction(tHash)
+		if errorExpected {
+			require.Error(t, err)
+		} else {
+			require.NoError(t, err)
+		}
+		_, err = bc.GetAppExecResults(tHash, trigger.Application)
+		if errorExpected {
+			require.Error(t, err)
+		} else {
+			require.NoError(t, err)
+		}
+		_, err = bc.GetBlock(bHash)
+		if errorExpected {
+			require.Error(t, err)
+		} else {
+			require.NoError(t, err)
+		}
+		_, err = bc.GetHeader(bHash)
+		require.NoError(t, err)
+		if !sHash.Equals(util.Uint256{}) {
+			sm := bc.GetStateModule()
+			_, err = sm.GetState(sHash, []byte{0xfb, 0xff, 0xff, 0xff, 0x0e}) // NEO committee key.
+			if errorExpected {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		}
+	}
+	t.Run("P2PStateExchangeExtensions off", func(t *testing.T) {
+		bc, acc := chain.NewSingleWithCustomConfig(t, func(c *config.ProtocolConfiguration) {
+			c.MaxTraceableBlocks = 2
+			c.GarbageCollectionPeriod = 2
+			c.RemoveUntraceableBlocks = true
+		})
+		e := neotest.NewExecutor(t, bc, acc, acc)
+		neoValidatorInvoker := e.ValidatorInvoker(e.NativeHash(t, nativenames.Neo))
+
+		tx1Hash := neoValidatorInvoker.Invoke(t, true, "transfer", acc.ScriptHash(), util.Uint160{1, 2, 3}, 1, nil)
+		tx1Height := bc.BlockHeight()
+		b1 := e.TopBlock(t)
+		sRoot, err := bc.GetStateModule().GetStateRoot(tx1Height)
+		require.NoError(t, err)
+
+		neoValidatorInvoker.Invoke(t, true, "transfer", acc.ScriptHash(), util.Uint160{1, 2, 3}, 1, nil)
+
+		_, h1, err := bc.GetTransaction(tx1Hash)
+		require.NoError(t, err)
+		require.Equal(t, tx1Height, h1)
+
+		check(t, bc, tx1Hash, b1.Hash(), sRoot.Root, false)
+		e.GenerateNewBlocks(t, 4)
+
+		// Wait for Run().
+		time.Sleep(2 * bcPersistInterval)
+		check(t, bc, tx1Hash, b1.Hash(), sRoot.Root, true)
+	})
+	t.Run("P2PStateExchangeExtensions on", func(t *testing.T) {
+		bc, acc := chain.NewSingleWithCustomConfig(t, func(c *config.ProtocolConfiguration) {
+			c.MaxTraceableBlocks = 2
+			c.GarbageCollectionPeriod = 2
+			c.RemoveUntraceableBlocks = true
+			c.P2PStateExchangeExtensions = true
+			c.StateSyncInterval = 2
+			c.StateRootInHeader = true
+		})
+		e := neotest.NewExecutor(t, bc, acc, acc)
+		neoValidatorInvoker := e.ValidatorInvoker(e.NativeHash(t, nativenames.Neo))
+
+		tx1Hash := neoValidatorInvoker.Invoke(t, true, "transfer", acc.ScriptHash(), util.Uint160{1, 2, 3}, 1, nil)
+		tx1Height := bc.BlockHeight()
+		b1 := e.TopBlock(t)
+		sRoot, err := bc.GetStateModule().GetStateRoot(tx1Height)
+		require.NoError(t, err)
+
+		tx2Hash := neoValidatorInvoker.Invoke(t, true, "transfer", acc.ScriptHash(), util.Uint160{1, 2, 3}, 1, nil)
+		tx2Height := bc.BlockHeight()
+		b2 := e.TopBlock(t)
+
+		_, h1, err := bc.GetTransaction(tx1Hash)
+		require.NoError(t, err)
+		require.Equal(t, tx1Height, h1)
+
+		e.GenerateNewBlocks(t, 3)
+
+		check(t, bc, tx1Hash, b1.Hash(), sRoot.Root, false)
+		check(t, bc, tx2Hash, b2.Hash(), sRoot.Root, false)
+
+		e.AddNewBlock(t)
+
+		check(t, bc, tx1Hash, b1.Hash(), util.Uint256{}, true)
+		check(t, bc, tx2Hash, b2.Hash(), util.Uint256{}, false)
+		_, h2, err := bc.GetTransaction(tx2Hash)
+		require.NoError(t, err)
+		require.Equal(t, tx2Height, h2)
 	})
 }
